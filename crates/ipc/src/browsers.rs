@@ -417,7 +417,10 @@ pub fn windows_can_run_extension(program: &str) -> bool {
 }
 
 /// The host manifest's file name, in every folder.
-pub const HOST_MANIFEST: &str = "com.misterdownloadmanager.host.json";
+pub const HOST_MANIFEST: &str = "com.xtremeturbomanager.host.json";
+/// The legacy (Mister Download Manager) host manifest's file name. XTM
+/// registers both names, so XTM's own extension and MDM's both connect.
+pub const LEGACY_HOST_MANIFEST: &str = "com.misterdownloadmanager.host.json";
 
 /// Linux and macOS (`mac`): the folders to write the host manifest into, each with the family
 /// whose manifest goes there, for this user (`home`, `config` = $XDG_CONFIG_HOME) or for
@@ -479,9 +482,10 @@ fn host_dirs_in(
     // A browser that reads a manifest for everyone naming this helper.
     let covered = |b: &Browser| {
         !mac && host.is_some_and(|host| {
-            b.linux_system
-                .iter()
-                .any(|d| names_program(&system(d).join(HOST_MANIFEST), host))
+            b.linux_system.iter().any(|d| {
+                names_program(&system(d).join(HOST_MANIFEST), host)
+                    || names_program(&system(d).join(LEGACY_HOST_MANIFEST), host)
+            })
         })
     };
     let support = home.join("Library/Application Support");
@@ -661,8 +665,14 @@ pub fn manifest_program(manifest: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The native host's name, which its manifests and registry entries carry.
-pub const HOST_NAME: &str = "com.misterdownloadmanager.host";
+/// The native host's name, which its manifests and registry entries carry:
+/// XTM's own, which the XTM browser extension connects to.
+pub const HOST_NAME: &str = "com.xtremeturbomanager.host";
+/// Mister Download Manager's host name, registered alongside XTM's so
+/// MDM's extension keeps connecting to XTM too.
+pub const LEGACY_HOST_NAME: &str = "com.misterdownloadmanager.host";
+/// Every host name XTM registers (its own first, then MDM's legacy name).
+pub const HOST_NAMES: [&str; 2] = [HOST_NAME, LEGACY_HOST_NAME];
 
 /// Windows: the registry keys the browsers look the native host up under (`<key>\HOST_NAME`'s
 /// default value: the manifest's path), under HKCU for one user or HKLM for everyone, each with
@@ -1577,10 +1587,7 @@ mod tests {
         // The AppImage's copy of the helper, whose AppImage was deleted.
         #[cfg(unix)]
         {
-            let copy = d
-                .path()
-                .join("browser-host")
-                .join("xtm-nmhost");
+            let copy = d.path().join("browser-host").join("xtm-nmhost");
             program(&copy);
             let image = d.path().join("MDM.AppImage");
             program(&image);

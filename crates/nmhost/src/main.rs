@@ -66,12 +66,14 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 mod win32;
 
-use mdm_ipc::browsers::HOST_NAME;
 #[cfg(windows)]
 use mdm_ipc::browsers::{
     Family, Holder, HostEntries, RegView, Repair, WINDOWS_HOST_KEYS, test_registry,
 };
-use mdm_ipc::extension::{FIREFOX_ID, STORE_ID, chromium_ids, store_id};
+#[cfg(any(windows, test))]
+use mdm_ipc::browsers::HOST_NAME;
+use mdm_ipc::browsers::HOST_NAMES;
+use mdm_ipc::extension::{FIREFOX_IDS, STORE_ID, chromium_ids, store_id};
 
 /// Chrome's external extensions: an entry naming the store's extension makes Chrome offer it at
 /// its next start ("New extension added"), the user turning it on there. HKLM's is read from the
@@ -1253,11 +1255,7 @@ fn deliver(cmd: &mdm_ipc::Command) -> Result<(), Undelivered> {
     // written next to this copy.
     let app = match std::fs::read_to_string(dir.join("app-path")) {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path.trim()),
-        _ => dir.join(if cfg!(windows) {
-            "xtm.exe"
-        } else {
-            "xtm"
-        }),
+        _ => dir.join(if cfg!(windows) { "xtm.exe" } else { "xtm" }),
     };
     let safari = SAFARI.load(std::sync::atomic::Ordering::Relaxed);
     let mut child = if safari {
@@ -1392,9 +1390,9 @@ fn this_program() -> Result<PathBuf, String> {
 
 /// The manifest Chromium browsers read: the host (`program`) may serve our extension's origin
 /// only.
-fn chromium_manifest(program: &std::path::Path) -> serde_json::Value {
+fn chromium_manifest(program: &std::path::Path, host_name: &str) -> serde_json::Value {
     serde_json::json!({
-        "name": HOST_NAME,
+        "name": host_name,
         "description": "X-TREME TURBO MANAGER",
         "path": program,
         "type": "stdio",
@@ -1403,13 +1401,13 @@ fn chromium_manifest(program: &std::path::Path) -> serde_json::Value {
 }
 
 /// Firefox's manifest: the same host, allowed for our add-on ID instead of an origin.
-fn firefox_manifest(program: &std::path::Path) -> serde_json::Value {
+fn firefox_manifest(program: &std::path::Path, host_name: &str) -> serde_json::Value {
     serde_json::json!({
-        "name": HOST_NAME,
+        "name": host_name,
         "description": "X-TREME TURBO MANAGER",
         "path": program,
         "type": "stdio",
-        "allowed_extensions": [FIREFOX_ID],
+        "allowed_extensions": FIREFOX_IDS,
     })
 }
 
@@ -1459,19 +1457,24 @@ fn origin(id: &str) -> String {
 fn our_caller(args: &[String]) -> bool {
     args.first()
         .is_some_and(|a| chromium_ids().iter().any(|id| *a == origin(id)))
-        || args.get(1).is_some_and(|a| a == FIREFOX_ID)
+        || args
+            .get(1)
+            .is_some_and(|a| FIREFOX_IDS.contains(&a.as_str()))
 }
 
 /// Windows: the manifest beside this exe that a browser of `family` reads, written when it isn't
 /// already what it should be (an installation for everyone can't write there, and needn't).
 #[cfg(windows)]
-fn own_manifest(family: Family) -> Result<PathBuf, String> {
+fn own_manifest(family: Family, host_name: &str) -> Result<PathBuf, String> {
     let program = this_program()?;
     let (name, value) = match family {
-        Family::Chromium => (format!("{HOST_NAME}.json"), chromium_manifest(&program)),
+        Family::Chromium => (
+            format!("{host_name}.json"),
+            chromium_manifest(&program, host_name),
+        ),
         Family::Gecko => (
-            format!("{HOST_NAME}.firefox.json"),
-            firefox_manifest(&program),
+            format!("{host_name}.firefox.json"),
+            firefox_manifest(&program, host_name),
         ),
     };
     let path = exe_dir()?.join(name);
@@ -1497,8 +1500,8 @@ fn reg_path(view: RegView, key: &str) -> (String, Option<&'static str>) {
 
 /// Windows: what `view`'s entry under `key` (`<key>\HOST_NAME`) says, when there is one.
 #[cfg(windows)]
-fn reg_value(view: RegView, key: &str) -> Option<String> {
-    let entry = format!(r"{key}\{HOST_NAME}");
+fn reg_value(view: RegView, key: &str, host_name: &str) -> Option<String> {
+    let entry = format!(r"{key}\{host_name}");
     win32::reg_string(&mdm_ipc::browsers::reg_place(
         view,
         &entry,
@@ -1518,7 +1521,12 @@ fn reg_at(args: &[&str], (path, switch): &(String, Option<&'static str>)) -> Res
 
 /// Windows: point `view`'s (HKCU, or HKLM's) entry under `key` at `manifest`.
 #[cfg(windows)]
-fn reg_point(view: RegView, key: &str, manifest: &std::path::Path) -> Result<(), String> {
+fn reg_point(
+    view: RegView,
+    key: &str,
+    manifest: &std::path::Path,
+    host_name: &str,
+) -> Result<(), String> {
     reg_at(
         &[
             "add",
@@ -1529,7 +1537,7 @@ fn reg_point(view: RegView, key: &str, manifest: &std::path::Path) -> Result<(),
             &manifest.display().to_string(),
             "/f",
         ],
-        &reg_path(view, &format!(r"{key}\{HOST_NAME}")),
+        &reg_path(view, &format!(r"{key}\{host_name}")),
     )
 }
 
@@ -1538,14 +1546,14 @@ fn reg_point(view: RegView, key: &str, manifest: &std::path::Path) -> Result<(),
 /// 32-bit program's) would be read instead of the one just written. It is removed; only MDM's
 /// own host name is ever touched.
 #[cfg(windows)]
-fn clear_32_bit(key: &str, manifest: &std::path::Path) -> Result<(), String> {
-    let Some(value) = reg_value(RegView::Machine32, key) else {
+fn clear_32_bit(key: &str, manifest: &std::path::Path, host_name: &str) -> Result<(), String> {
+    let Some(value) = reg_value(RegView::Machine32, key, host_name) else {
         return Ok(());
     };
     if mdm_ipc::browsers::names_manifest(&value, manifest) {
         return Ok(());
     }
-    let entry = format!(r"{key}\{HOST_NAME}");
+    let entry = format!(r"{key}\{host_name}");
     reg_at(&["delete", "/f"], &reg_path(RegView::Machine32, &entry))?;
     println!(
         r"{}: {value}, removed (the browsers read it before {})",
@@ -1566,11 +1574,15 @@ fn register(all_users: bool) -> Result<(), String> {
     } else {
         RegView::User
     };
-    for (key, family) in WINDOWS_HOST_KEYS {
-        let manifest = own_manifest(family)?;
-        reg_point(view, key, &manifest)?;
-        if all_users {
-            clear_32_bit(key, &manifest)?;
+    // Both host names: XTM's own and MDM's legacy one, so both extensions
+    // connect to this copy.
+    for host_name in HOST_NAMES {
+        for (key, family) in WINDOWS_HOST_KEYS {
+            let manifest = own_manifest(family, host_name)?;
+            reg_point(view, key, &manifest, host_name)?;
+            if all_users {
+                clear_32_bit(key, &manifest, host_name)?;
+            }
         }
     }
     // Chrome offers the store's extension once it is listed (never a placeholder ID).
@@ -1595,10 +1607,11 @@ fn register(all_users: bool) -> Result<(), String> {
         ])?;
     }
     println!(
-        "registered {HOST_NAME} for Chrome, Edge, Brave, Helium and the other Chromium browsers \
+        "registered {} for Chrome, Edge, Brave, Helium and the other Chromium browsers \
          ({}), and for Firefox, Zen and its other forks ({})",
-        own_manifest(Family::Chromium)?.display(),
-        own_manifest(Family::Gecko)?.display()
+        HOST_NAMES.join(" and "),
+        own_manifest(Family::Chromium, HOST_NAME)?.display(),
+        own_manifest(Family::Gecko, HOST_NAME)?.display()
     );
     Ok(())
 }
@@ -1612,41 +1625,44 @@ fn register(all_users: bool) -> Result<(), String> {
 fn repair() -> Result<(), String> {
     portable_refused()?;
     temporary_refused()?;
-    let holder = |view, key: &str| {
-        reg_value(view, key).map(|v| Holder::of(&mdm_ipc::browsers::registered_manifest(&v)))
+    let holder = |view, key: &str, host_name: &str| {
+        reg_value(view, key, host_name)
+            .map(|v| Holder::of(&mdm_ipc::browsers::registered_manifest(&v)))
     };
     let mut repaired = 0;
-    for (key, family) in WINDOWS_HOST_KEYS {
-        let entries = HostEntries {
-            user: holder(RegView::User, key),
-            machine32: holder(RegView::Machine32, key),
-            machine64: holder(RegView::Machine64, key),
-        };
-        let entry = format!(r"{key}\{HOST_NAME}");
-        let user = &entries.user;
-        match mdm_ipc::browsers::windows_repair(user.as_ref(), entries.machine()) {
-            Repair::Keep => continue,
-            Repair::Take => {
-                let manifest = own_manifest(family)?;
-                reg_point(RegView::User, key, &manifest)?;
-                match (user, entries.in_the_way()) {
-                    (None, Some(read)) => println!(
-                        r"HKCU\{entry}: none, and {} is {read:?}; now {}",
-                        RegView::Machine32.shown(&entry),
-                        manifest.display()
-                    ),
-                    _ => println!(r"HKCU\{entry}: {user:?}, now {}", manifest.display()),
+    for host_name in HOST_NAMES {
+        for (key, family) in WINDOWS_HOST_KEYS {
+            let entries = HostEntries {
+                user: holder(RegView::User, key, host_name),
+                machine32: holder(RegView::Machine32, key, host_name),
+                machine64: holder(RegView::Machine64, key, host_name),
+            };
+            let entry = format!(r"{key}\{host_name}");
+            let user = &entries.user;
+            match mdm_ipc::browsers::windows_repair(user.as_ref(), entries.machine()) {
+                Repair::Keep => continue,
+                Repair::Take => {
+                    let manifest = own_manifest(family, host_name)?;
+                    reg_point(RegView::User, key, &manifest, host_name)?;
+                    match (user, entries.in_the_way()) {
+                        (None, Some(read)) => println!(
+                            r"HKCU\{entry}: none, and {} is {read:?}; now {}",
+                            RegView::Machine32.shown(&entry),
+                            manifest.display()
+                        ),
+                        _ => println!(r"HKCU\{entry}: {user:?}, now {}", manifest.display()),
+                    }
+                }
+                Repair::Clear => {
+                    reg_at(&["delete", "/f"], &reg_path(RegView::User, &entry))?;
+                    println!(r"HKCU\{entry}: {user:?}, removed (the computer's works)");
                 }
             }
-            Repair::Clear => {
-                reg_at(&["delete", "/f"], &reg_path(RegView::User, &entry))?;
-                println!(r"HKCU\{entry}: {user:?}, removed (the computer's works)");
-            }
+            repaired += 1;
         }
-        repaired += 1;
     }
     if repaired == 0 {
-        println!("{HOST_NAME}: nothing to repair");
+        println!("{}: nothing to repair", HOST_NAMES.join(" and "));
     }
     Ok(())
 }
@@ -1659,20 +1675,24 @@ fn unregister(all_users: bool) -> Result<(), String> {
         RegView::User
     };
     let dir = exe_dir()?;
-    for (key, family) in WINDOWS_HOST_KEYS {
-        let entry = format!(r"{key}\{HOST_NAME}");
-        let _ = reg_at(&["delete", "/f"], &reg_path(view, &entry));
-        // #1688: and the computer's 32-bit one, when it names this copy's manifest.
-        let manifest = dir.join(match family {
-            Family::Chromium => format!("{HOST_NAME}.json"),
-            Family::Gecko => format!("{HOST_NAME}.firefox.json"),
-        });
-        if all_users
-            && reg_value(RegView::Machine32, key)
-                .is_some_and(|v| mdm_ipc::browsers::names_manifest(&v, &manifest))
-        {
-            let _ = reg_at(&["delete", "/f"], &reg_path(RegView::Machine32, &entry));
+    for host_name in HOST_NAMES {
+        for (key, family) in WINDOWS_HOST_KEYS {
+            let entry = format!(r"{key}\{host_name}");
+            let _ = reg_at(&["delete", "/f"], &reg_path(view, &entry));
+            // #1688: and the computer's 32-bit one, when it names this copy's manifest.
+            let manifest = dir.join(match family {
+                Family::Chromium => format!("{host_name}.json"),
+                Family::Gecko => format!("{host_name}.firefox.json"),
+            });
+            if all_users
+                && reg_value(RegView::Machine32, key, host_name)
+                    .is_some_and(|v| mdm_ipc::browsers::names_manifest(&v, &manifest))
+            {
+                let _ = reg_at(&["delete", "/f"], &reg_path(RegView::Machine32, &entry));
+            }
         }
+        let _ = std::fs::remove_file(dir.join(format!("{host_name}.json")));
+        let _ = std::fs::remove_file(dir.join(format!("{host_name}.firefox.json")));
     }
     let external = if all_users {
         RegView::Machine32
@@ -1681,9 +1701,7 @@ fn unregister(all_users: bool) -> Result<(), String> {
     };
     let (path, _) = reg_path(external, &format!(r"{CHROME_EXTERNAL_KEY}\{STORE_ID}"));
     let _ = reg(&["delete", &path, "/f", "/reg:32"]);
-    let _ = std::fs::remove_file(dir.join(format!("{HOST_NAME}.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{HOST_NAME}.firefox.json")));
-    println!("unregistered {HOST_NAME}");
+    println!("unregistered {}", HOST_NAMES.join(" and "));
     Ok(())
 }
 
@@ -1770,7 +1788,17 @@ fn register_as(all_users: bool, at_start: bool) -> Result<(), String> {
     mount_refused()?;
     temporary_refused()?;
     let program = this_program()?;
-    let (chromium, firefox) = (chromium_manifest(&program), firefox_manifest(&program));
+    // Both host names (XTM's and MDM's legacy one), so both extensions connect.
+    let manifests: Vec<(&str, serde_json::Value, serde_json::Value)> = HOST_NAMES
+        .iter()
+        .map(|h| {
+            (
+                *h,
+                chromium_manifest(&program, h),
+                firefox_manifest(&program, h),
+            )
+        })
+        .collect();
     let dirs = host_dirs(all_users, Some(&program));
     // At a start, a manifest that works naming another copy stays.
     let keeps = |manifest: &std::path::Path| {
@@ -1793,42 +1821,50 @@ fn register_as(all_users: bool, at_start: bool) -> Result<(), String> {
                 continue;
             }
             covered += 1;
-            let manifest = dir.join(format!("{HOST_NAME}.json"));
-            if keeps(&manifest) {
-                println!("kept {} (another copy's, which works)", manifest.display());
-            } else if std::fs::remove_file(&manifest).is_ok() {
-                println!(
-                    "removed {} (the browser reads the one for everyone)",
-                    manifest.display()
-                );
+            for host_name in HOST_NAMES {
+                let manifest = dir.join(format!("{host_name}.json"));
+                if keeps(&manifest) {
+                    println!("kept {} (another copy's, which works)", manifest.display());
+                } else if std::fs::remove_file(&manifest).is_ok() {
+                    println!(
+                        "removed {} (the browser reads the one for everyone)",
+                        manifest.display()
+                    );
+                }
             }
         }
     }
     if covered > 0 {
         println!(
-            "registered {HOST_NAME} for everyone by the package: {covered} of this user's \
-             browser folders need nothing"
+            "registered {} for everyone by the package: {covered} of this user's \
+             browser folders need nothing",
+            HOST_NAMES.join(" and ")
         );
     }
     // One browser's folder that can't be written doesn't keep the others from theirs.
     let mut failed = Vec::new();
     for (dir, is_firefox) in &dirs {
-        let manifest = if *is_firefox { &firefox } else { &chromium };
-        let file = dir.join(format!("{HOST_NAME}.json"));
-        if keeps(&file) {
-            println!("kept {} (another copy's, which works)", file.display());
-            continue;
-        }
-        let written = std::fs::create_dir_all(dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))
-            .and_then(|()| write_json(&dir.join(format!("{HOST_NAME}.json")), manifest));
-        match written {
-            Ok(()) => println!("registered {HOST_NAME} in {}", dir.display()),
-            Err(e) => failed.push(e),
+        for (host_name, chromium, firefox) in &manifests {
+            let manifest = if *is_firefox { firefox } else { chromium };
+            let file = dir.join(format!("{host_name}.json"));
+            if keeps(&file) {
+                println!("kept {} (another copy's, which works)", file.display());
+                continue;
+            }
+            let written = std::fs::create_dir_all(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))
+                .and_then(|()| write_json(&file, manifest));
+            match written {
+                Ok(()) => println!("registered {host_name} in {}", dir.display()),
+                Err(e) => failed.push(e),
+            }
         }
     }
     if dirs.is_empty() && covered == 0 {
-        println!("registered {HOST_NAME} for no browser: none found");
+        println!(
+            "registered {} for no browser: none found",
+            HOST_NAMES.join(" and ")
+        );
     }
     if !failed.is_empty() {
         return Err(failed.join("; "));
@@ -1855,12 +1891,14 @@ fn register_as(all_users: bool, at_start: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 fn unregister(all_users: bool) -> Result<(), String> {
     for (dir, _) in host_dirs(all_users, None) {
-        let _ = std::fs::remove_file(dir.join(format!("{HOST_NAME}.json")));
+        for host_name in HOST_NAMES {
+            let _ = std::fs::remove_file(dir.join(format!("{host_name}.json")));
+        }
     }
     for (dir, _) in external_dirs(all_users) {
         let _ = std::fs::remove_file(dir.join(format!("{STORE_ID}.json")));
     }
-    println!("unregistered {HOST_NAME}");
+    println!("unregistered {}", HOST_NAMES.join(" and "));
     Ok(())
 }
 
@@ -1879,13 +1917,15 @@ fn package_manifests(root: Option<&str>) -> Result<(), String> {
     for (dir, family) in mdm_ipc::browsers::LINUX_SYSTEM_HOST_DIRS {
         let dir = root.join(dir.trim_start_matches('/'));
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let manifest = match family {
-            mdm_ipc::browsers::Family::Chromium => chromium_manifest(program),
-            mdm_ipc::browsers::Family::Gecko => firefox_manifest(program),
-        };
-        let path = dir.join(format!("{HOST_NAME}.json"));
-        write_json(&path, &manifest)?;
-        println!("{}", path.display());
+        for host_name in HOST_NAMES {
+            let manifest = match family {
+                mdm_ipc::browsers::Family::Chromium => chromium_manifest(program, host_name),
+                mdm_ipc::browsers::Family::Gecko => firefox_manifest(program, host_name),
+            };
+            let path = dir.join(format!("{host_name}.json"));
+            write_json(&path, &manifest)?;
+            println!("{}", path.display());
+        }
     }
     Ok(())
 }
@@ -2053,8 +2093,9 @@ mod tests {
     /// served: the manifest's allowed_origins and the host's own caller check agree.
     #[test]
     fn store_and_unpacked_extensions_both_allowed() {
-        let manifest = chromium_manifest(&this_program().unwrap());
+        let manifest = chromium_manifest(&this_program().unwrap(), HOST_NAME);
         for id in [
+            "idpndnhleifgomdcdbmmdchledkonjoo",
             "ejoleppdfgjdndddcjoehopknmlglojp",
             "oogbclbbninliongijffeeggalppliok",
         ] {
@@ -2103,7 +2144,9 @@ mod tests {
         for id in chromium_ids() {
             assert!(our_caller(&s(&[&format!("chrome-extension://{id}/")])));
         }
-        assert!(our_caller(&s(&[r"C:\x\host.firefox.json", FIREFOX_ID])));
+        for id in FIREFOX_IDS {
+            assert!(our_caller(&s(&[r"C:\x\host.firefox.json", id])));
+        }
         assert!(!our_caller(&s(&["chrome-extension://someoneelse/"])));
         assert!(!our_caller(&s(&[r"C:\x\host.json", "evil@example.com"])));
         assert!(!our_caller(&[]));

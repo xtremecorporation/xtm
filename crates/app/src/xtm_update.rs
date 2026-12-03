@@ -8,15 +8,23 @@
 //! "Install later" downloads in the background and Velopack applies it when
 //! XTM closes, so the next open is the new version.
 //!
-//! NOTE for Rayhan: updates only reach users once a Velopack release feed is
-//! published (e.g. GitHub Releases of XTM's own repo, or any static HTTPS
-//! folder holding the `vpk pack` output). Put that feed address in
-//! UPDATE_FEED_URL below (or set the XTM_UPDATE_FEED_URL environment
-//! variable, which also accepts a local folder path for testing). Until
-//! then no update check leaves this computer, and a portable (zip) copy
-//! cannot self-update: only a copy installed with the Velopack Setup.exe
-//! can. There is no true server "push": the 30-second polling above is the
-//! mechanism that notices a published update.
+//! Hosting (Rayhan's decision, 2026-12-03): everything lives on GitHub.
+//! The update feed is the GitHub Releases of XTM's own repo
+//! (UPDATE_FEED_URL below, read through Velopack's GithubSource). Each
+//! release carries the `vpk pack` output as assets — releases.win.json,
+//! the *-full.nupkg package and the Setup.exe installer — produced by the
+//! repo's Release Windows GitHub Actions workflow when a v* tag is pushed
+//! (or the workflow is run manually). So publishing a new version on
+//! GitHub is all it takes: installed copies notice it on the next poll
+//! and offer the prompt above. There is no true server "push": the
+//! 30-second polling is the mechanism that notices a published update.
+//! Note: unauthenticated GitHub API checks are rate-limited per IP, so an
+//! occasional check may fail and simply succeed on a later poll.
+//!
+//! A portable (zip) copy cannot self-update: only a copy installed with
+//! the Velopack Setup.exe can. For testing, the XTM_UPDATE_FEED_URL
+//! environment variable overrides the feed and also accepts a local
+//! folder path holding `vpk pack` output.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -24,22 +32,22 @@ use std::time::Duration;
 use crate::dialogs::{Outcome, window};
 use crate::winui::{self, ButtonKind, r};
 
-/// The published Velopack update feed (folder URL holding releases.win.json
-/// and the packages `vpk pack` produced). PLACEHOLDER: empty until Rayhan
-/// approves publishing a feed and puts its address here.
-pub const UPDATE_FEED_URL: &str = "";
+/// The GitHub repository whose Releases host XTM's Velopack update feed
+/// (releases.win.json + *-full.nupkg + Setup.exe assets, produced by the
+/// Release Windows workflow). Read through Velopack's GithubSource.
+pub const UPDATE_FEED_URL: &str = "https://github.com/xtremecorporation/xtm";
 
 /// How often the running app checks the feed for a new release.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
-fn feed() -> Option<String> {
+fn feed() -> String {
     if let Ok(v) = std::env::var("XTM_UPDATE_FEED_URL") {
         let v = v.trim().to_owned();
         if !v.is_empty() {
-            return Some(v);
+            return v;
         }
     }
-    (!UPDATE_FEED_URL.is_empty()).then(|| UPDATE_FEED_URL.to_owned())
+    UPDATE_FEED_URL.to_owned()
 }
 
 /// A found update waiting for the user's choice.
@@ -67,9 +75,11 @@ pub fn start_poller() {
     POLLER.call_once(|| {
         std::thread::Builder::new()
             .name("xtm-update".into())
-            .spawn(|| loop {
-                check_once(false);
-                std::thread::sleep(CHECK_EVERY);
+            .spawn(|| {
+                loop {
+                    check_once(false);
+                    std::thread::sleep(CHECK_EVERY);
+                }
             })
             .ok();
     });
@@ -106,7 +116,15 @@ fn set_status(s: String) {
 
 #[cfg(not(target_os = "android"))]
 fn manager(feed: &str) -> Result<velopack::UpdateManager, velopack::Error> {
-    if feed.starts_with("http://") || feed.starts_with("https://") {
+    if feed.contains("github.com/") {
+        // The published feed: GitHub Releases of XTM's repo. No access
+        // token (public repo) and stable releases only (no prereleases).
+        velopack::UpdateManager::new(
+            velopack::sources::GithubSource::new(feed, None, false),
+            None,
+            None,
+        )
+    } else if feed.starts_with("http://") || feed.starts_with("https://") {
         velopack::UpdateManager::new(velopack::sources::HttpSource::new(feed), None, None)
     } else {
         // A local folder (testing a feed before publishing it).
@@ -124,15 +142,7 @@ fn check_once(manual: bool) {
         if PENDING.lock().map(|p| p.is_some()).unwrap_or(false) {
             return;
         }
-        let Some(feed) = feed() else {
-            if manual {
-                set_status(
-                    "Updates are not published yet: no update feed is configured for XTM."
-                        .into(),
-                );
-            }
-            return;
-        };
+        let feed = feed();
         let um = match manager(&feed) {
             Ok(um) => um,
             Err(e) => {
@@ -185,7 +195,7 @@ pub fn install_now() {
         std::thread::Builder::new()
             .name("xtm-update-now".into())
             .spawn(move || {
-                let Some(feed) = feed() else { return };
+                let feed = feed();
                 let result = manager(&feed).and_then(|um| {
                     set_status(format!("Downloading XTM {}...", pending.version));
                     um.download_updates(&pending.info, None)?;
@@ -210,7 +220,7 @@ pub fn install_later() {
         std::thread::Builder::new()
             .name("xtm-update-later".into())
             .spawn(move || {
-                let Some(feed) = feed() else { return };
+                let feed = feed();
                 let result = manager(&feed).and_then(|um| {
                     um.download_updates(&pending.info, None)?;
                     um.wait_exit_then_apply_updates(
@@ -226,9 +236,7 @@ pub fn install_later() {
                          the next open is the new version.",
                         pending.version
                     )),
-                    Err(e) => {
-                        set_status(format!("The update couldn't be downloaded: {e}"))
-                    }
+                    Err(e) => set_status(format!("The update couldn't be downloaded: {e}")),
                 }
             })
             .ok();

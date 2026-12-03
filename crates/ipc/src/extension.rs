@@ -2,7 +2,11 @@
 //! host (which serves it and notes each browser that starts it) and the app (which offers to
 //! install it until one has).
 
-/// The extension's ID loaded unpacked (the public key in extension/manifest.json).
+/// XTM's own extension ID (the public key in the delivered
+/// XTM-browser-extension.zip / extension/manifest.json).
+pub const XTM_ID: &str = "idpndnhleifgomdcdbmmdchledkonjoo";
+/// Mister Download Manager's extension ID loaded unpacked (its public key);
+/// still served, so MDM's extension connects to XTM too.
 pub const UNPACKED_ID: &str = "oogbclbbninliongijffeeggalppliok";
 /// Its ID in the Chrome Web Store, which signs it with the store's own key
 /// (tools/extension/pack.ps1 leaves the manifest's key out of the store's copy). [`store_id`] is
@@ -14,8 +18,12 @@ pub const OTHER_STORE_IDS: [&str; 2] = ["EDGE_ADDONS_ID_PENDING", "OPERA_ADDONS_
 /// The Firefox add-on's page on addons.mozilla.org (listed: Firefox installs and updates it from
 /// there).
 pub const FIREFOX_PAGE: &str = "https://addons.mozilla.org/firefox/addon/mister-download-manager/";
-/// The Firefox add-on's ID (extension/manifest.firefox.json).
+/// XTM's Firefox add-on ID (extension/manifest.firefox.json).
+pub const XTM_FIREFOX_ID: &str = "xtm@xtcorp.pro.bd";
+/// Mister Download Manager's Firefox add-on ID; still served too.
 pub const FIREFOX_ID: &str = "integration@misterdownloadmanager.com";
+/// Every Firefox add-on ID the native host serves.
+pub const FIREFOX_IDS: [&str; 2] = [XTM_FIREFOX_ID, FIREFOX_ID];
 /// Chrome's update service: an external-install entry naming it makes Chrome offer the store's
 /// extension at its next start (developer.chrome.com, "Alternative extension distribution
 /// options").
@@ -37,7 +45,8 @@ pub fn store_id() -> Option<&'static str> {
 
 /// The Chromium extensions the native host serves: unpacked, and each store's once listed.
 pub fn chromium_ids() -> Vec<&'static str> {
-    std::iter::once(UNPACKED_ID)
+    std::iter::once(XTM_ID)
+        .chain(std::iter::once(UNPACKED_ID))
         .chain(store_id())
         .chain(OTHER_STORE_IDS.into_iter().filter(|id| valid_id(id)))
         .collect()
@@ -131,9 +140,10 @@ mod tests {
     fn store_and_unpacked_both_served() {
         assert_eq!(STORE_ID, "ejoleppdfgjdndddcjoehopknmlglojp");
         assert_eq!(UNPACKED_ID, "oogbclbbninliongijffeeggalppliok");
+        assert_eq!(XTM_ID, "idpndnhleifgomdcdbmmdchledkonjoo");
         let ids = chromium_ids();
         assert!(
-            ids.contains(&UNPACKED_ID) && ids.contains(&STORE_ID),
+            ids.contains(&XTM_ID) && ids.contains(&UNPACKED_ID) && ids.contains(&STORE_ID),
             "{ids:?}"
         );
         assert_eq!(

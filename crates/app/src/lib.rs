@@ -121,9 +121,9 @@ mod whereis;
 #[cfg(windows)]
 mod win32;
 mod winui;
-mod xtm_update;
 #[cfg(any(target_os = "linux", test))]
 mod xdgicons;
+mod xtm_update;
 mod zippreview;
 
 /// The application's id: Wayland's app_id and X11's WM_CLASS of every window of ours
