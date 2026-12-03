@@ -1,12 +1,16 @@
-# XTM Windows release — build the portable zip on a GitHub Windows runner and
-# attach it to the v0.5.2 release, then publish that release.
+# XTM Windows release — build on a GitHub Windows runner and attach to the
+# GitHub Release: the portable zip plus the Velopack installer/feed assets
+# (XtremeTurboManager-win-Setup.exe, releases.win.json,
+# XtremeTurboManager-<version>-full.nupkg), then publish that release.
 #
-# Why this exists: the 41.7 MB zip built locally could not be attached to the
-# draft release through the browser upload, so the zip is built here instead,
-# from this repository's own source, and attached with the gh CLI.
+# Everything is hosted on GitHub (Rayhan's decision, 2026-12-03): installed
+# XTM copies read updates from this repo's GitHub Releases through
+# Velopack's GithubSource (crates/app/src/xtm_update.rs), so publishing a
+# new release here is what delivers the update to users.
 #
-# Manual trigger only (Actions > Release Windows > Run workflow). Safe to
-# re-run: the zip asset is replaced (--clobber) and publishing an already
+# Triggers: pushing a v* tag (version/tag taken from the tag), or manually
+# (Actions > Release Windows > Run workflow; defaults to v0.5.2). Safe to
+# re-run: assets are replaced (--clobber) and publishing an already
 # published release is a no-op edit. The already-attached
 # XTM-browser-extension.zip asset is never touched.
 #
@@ -19,6 +23,9 @@ name: Release Windows
 
 "on":
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
 
 permissions:
   contents: write
@@ -35,14 +42,41 @@ jobs:
     # for build + tests); this job builds only, no tests.
     timeout-minutes: 90
     env:
-      TAG: v0.5.2
       TARGET: x86_64-pc-windows-msvc
       ZIP: X-TREME-TURBO-MANAGER-windows-x64.zip
+      # Velopack pack id: permanent identity of the installed app, never
+      # change it after shipping (installed copies update by this id).
+      PACK_ID: XtremeTurboManager
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: main
+          # Tag push: build that tag. Manual run: the branch it was run
+          # from (main).
+          ref: ${{ github.ref }}
           persist-credentials: false
+
+      # Tag push vX.Y.Z -> TAG=vX.Y.Z, VERSION=X.Y.Z. Manual run defaults
+      # to v0.5.2. The version must match the workspace Cargo version, or
+      # the built app would report the old version and update-loop.
+      - name: Resolve tag and version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ('${{ github.event_name }}' -eq 'push') {
+            $tag = '${{ github.ref_name }}'
+          } else {
+            $tag = 'v0.5.2'
+          }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "tag '$tag' is not vX.Y.Z" }
+          $version = $Matches[1]
+          $cargo = Get-Content 'Cargo.toml' -Raw
+          if ($cargo -notmatch '(?m)^version = "([^"]+)"') { throw 'workspace version not found in Cargo.toml' }
+          if ($Matches[1] -ne $version) {
+            throw "tag version $version does not match Cargo.toml workspace version $($Matches[1]) - bump Cargo.toml first"
+          }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "tag: $tag, version: $version"
 
       # Every binary asset in this repo is a .b64 text file; restore the real
       # files (icons, .ico, geo table, flags, ...) the build embeds.
@@ -141,14 +175,16 @@ jobs:
 
           AUTO-UPDATES (Velopack)
           -----------------------
-          XTM includes the Velopack auto-updater. Once XTM is installed with the
-          Velopack Setup.exe and an update feed is published, XTM checks the feed
-          at startup and every 30 seconds while running. When an update is found
-          it asks: "Download and install now" (downloads, applies, restarts) or
-          "Install later" (downloads in the background and installs when XTM
-          closes, so the next open is the new version).
-          This portable zip copy cannot self-update, and no update feed is
-          published yet, so no update check leaves this computer.
+          XTM includes the Velopack auto-updater, hosted on GitHub: updates are
+          published as GitHub Releases of https://github.com/xtremecorporation/xtm.
+          A copy installed with the Velopack Setup.exe (the
+          XtremeTurboManager-win-Setup.exe asset on the release page) checks
+          GitHub at startup and every 30 seconds while running. When an update
+          is found it asks: "Download and install now" (downloads, applies,
+          restarts) or "Install later" (downloads in the background and
+          installs when XTM closes, so the next open is the new version).
+          This portable zip copy cannot self-update; install with Setup.exe
+          to get automatic updates.
 
           NOTES FOR THIS BUILD
           --------------------
@@ -185,35 +221,97 @@ jobs:
           "zip: $($zipItem.Name) $($zipItem.Length) bytes"
           "sha256: $((Get-FileHash $env:ZIP -Algorithm SHA256).Hash.ToLowerInvariant())"
 
-      - name: Attach zip to release and publish
+      # Velopack installer + update feed assets, packed from the same staged
+      # folder as the portable zip (all 4 exes, main exe xtm.exe). vpk is
+      # pinned to the velopack crate version in Cargo.lock (1.2.161) so the
+      # pack format always matches the updater compiled into the app.
+      # Output: XtremeTurboManager-win-Setup.exe, releases.win.json and
+      # XtremeTurboManager-<version>-full.nupkg in velopack-out/. A fresh
+      # output folder each run means full packages only, no delta.
+      - name: Pack Velopack installer and feed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # One Setup.exe must install everything: main app + CLI + MCP +
+          # browser native-messaging host. Refuse to pack if any is missing
+          # from the staged folder.
+          foreach ($exe in @('xtm.exe', 'xtm-cli.exe', 'xtm-mcp.exe', 'xtm-nmhost.exe')) {
+            $p = Join-Path 'dist/X-TREME-TURBO-MANAGER' $exe
+            if (-not (Test-Path $p)) { throw "pack directory is missing $exe - Setup.exe would not contain all four exes" }
+            if ((Get-Item $p).Length -eq 0) { throw "pack directory has empty $exe" }
+            "pack input: $p $((Get-Item $p).Length) bytes"
+          }
+          dotnet tool install vpk --version 1.2.161 --tool-path .vpk
+          if ($LASTEXITCODE -ne 0) { throw "dotnet tool install vpk failed ($LASTEXITCODE)" }
+          ./.vpk/vpk pack `
+            --packId $env:PACK_ID `
+            --packVersion $env:VERSION `
+            --packDir 'dist/X-TREME-TURBO-MANAGER' `
+            --mainExe 'xtm.exe' `
+            --packTitle 'X-TREME TURBO MANAGER' `
+            --icon 'crates/app/assets/icons/app/xtm.ico' `
+            --outputDir 'velopack-out'
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed ($LASTEXITCODE)" }
+          $setup = "velopack-out/$env:PACK_ID-win-Setup.exe"
+          $feed = 'velopack-out/releases.win.json'
+          $full = "velopack-out/$env:PACK_ID-$env:VERSION-full.nupkg"
+          foreach ($need in @($setup, $feed, $full)) {
+            if (-not (Test-Path $need)) { throw "missing Velopack asset: $need" }
+            $len = (Get-Item $need).Length
+            if ($len -lt 1KB) { throw "Velopack asset suspiciously small: $need ($len bytes)" }
+            "velopack asset: $need $len bytes"
+          }
+          if ((Get-Item $setup).Length -lt 1MB) { throw 'Setup.exe suspiciously small' }
+          if ((Get-Item $full).Length -lt 1MB) { throw 'full nupkg suspiciously small' }
+          # The feed must actually list this version's full package.
+          $feedJson = Get-Content $feed -Raw | ConvertFrom-Json
+          $listed = @($feedJson.Assets | ForEach-Object { $_.FileName })
+          $listed | ForEach-Object { "feed entry: $_" }
+          if ($listed -notcontains "$env:PACK_ID-$env:VERSION-full.nupkg") {
+            throw "releases.win.json does not list $env:PACK_ID-$env:VERSION-full.nupkg"
+          }
+
+      - name: Attach assets to release and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # Portable zip + Velopack installer/feed assets. The feed file
+          # name (releases.win.json) and package name are what installed
+          # XTM copies look for on GitHub Releases; do not rename them.
+          $assets = @(
+            $env:ZIP,
+            "velopack-out/$env:PACK_ID-win-Setup.exe",
+            'velopack-out/releases.win.json',
+            "velopack-out/$env:PACK_ID-$env:VERSION-full.nupkg"
+          )
+          foreach ($a in $assets) {
+            if (-not (Test-Path $a)) { throw "missing asset before upload: $a" }
+          }
           gh release view $env:TAG --json isDraft,url 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            # Existing release (the prepared draft): attach/replace only the
-            # Windows zip, keep title, notes and the extension asset as they
-            # are, then publish.
-            gh release upload $env:TAG $env:ZIP --clobber
+            # Existing release: attach/replace only our assets, keep title,
+            # notes and the extension asset as they are, then publish.
+            gh release upload $env:TAG @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
             gh release edit $env:TAG --draft=false
             if ($LASTEXITCODE -ne 0) { throw "gh release edit (publish) failed ($LASTEXITCODE)" }
           } else {
-            # No release yet: create it published, with the same title/notes
-            # as the prepared draft.
-            $notes = @'
-          First Windows release of X-TREME TURBO MANAGER (XTM) by X-TREME CORPORATION.
+            # No release yet (new tag): create it published.
+            $notes = @"
+          X-TREME TURBO MANAGER (XTM) $env:TAG for Windows x64, by X-TREME CORPORATION.
 
-          Download X-TREME-TURBO-MANAGER-windows-x64.zip below, unzip it, and run xtm.exe. No installation needed.
+          Install (recommended, automatic updates): download $env:PACK_ID-win-Setup.exe below and run it. Installed copies update themselves from this repo's GitHub Releases through Velopack.
+
+          Portable: download X-TREME-TURBO-MANAGER-windows-x64.zip, unzip it, and run xtm.exe. No installation needed, but the portable copy cannot self-update.
 
           Note: the app is not code-signed yet, so Windows SmartScreen may warn on first run - choose More info, then Run anyway.
 
           XTM is a fork of Mister Download Manager by Ahmed Nefzaoui, licensed under GPL-3.0. See ATTRIBUTION.md and LICENSE in this repository.
-          '@
+          "@
             Set-Content -Path 'release-notes.md' -Value $notes -Encoding utf8
-            gh release create $env:TAG $env:ZIP --target main --title 'X-TREME TURBO MANAGER v0.5.2 - Windows x64' --notes-file 'release-notes.md'
+            gh release create $env:TAG @assets --target '${{ github.sha }}' --title "X-TREME TURBO MANAGER $env:TAG - Windows x64" --notes-file 'release-notes.md'
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
 
@@ -226,7 +324,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "gh release view failed ($LASTEXITCODE)" }
           $json = gh release view $env:TAG --json isDraft,url,assets | ConvertFrom-Json
           if ($json.isDraft) { throw 'release is still a draft' }
-          $asset = $json.assets | Where-Object { $_.name -eq $env:ZIP }
-          if (-not $asset) { throw "$env:ZIP is not attached to the release" }
+          foreach ($want in @(
+            $env:ZIP,
+            "$env:PACK_ID-win-Setup.exe",
+            'releases.win.json',
+            "$env:PACK_ID-$env:VERSION-full.nupkg"
+          )) {
+            $asset = $json.assets | Where-Object { $_.name -eq $want }
+            if (-not $asset) { throw "$want is not attached to the release" }
+            if ($asset.size -lt 1KB) { throw "$want on the release is suspiciously small: $($asset.size) bytes" }
+          }
           "release: $($json.url)"
           foreach ($a in $json.assets) { "asset: $($a.name) $($a.size) bytes" }
