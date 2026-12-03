@@ -249,6 +249,7 @@ jobs:
             --packDir 'dist/X-TREME-TURBO-MANAGER' `
             --mainExe 'xtm.exe' `
             --packTitle 'X-TREME TURBO MANAGER' `
+            --runtime 'win-x64' `
             --icon 'crates/app/assets/icons/app/xtm.ico' `
             --outputDir 'velopack-out'
           if ($LASTEXITCODE -ne 0) { throw "vpk pack failed ($LASTEXITCODE)" }
@@ -258,7 +259,10 @@ jobs:
           foreach ($need in @($setup, $feed, $full)) {
             if (-not (Test-Path $need)) { throw "missing Velopack asset: $need" }
             $len = (Get-Item $need).Length
-            if ($len -lt 1KB) { throw "Velopack asset suspiciously small: $need ($len bytes)" }
+            # The feed JSON is legitimately tiny (270 bytes for one
+            # release); the binaries must be large (checked below).
+            $min = if ($need -eq $feed) { 100 } else { 1KB }
+            if ($len -lt $min) { throw "Velopack asset suspiciously small: $need ($len bytes)" }
             "velopack asset: $need $len bytes"
           }
           if ((Get-Item $setup).Length -lt 1MB) { throw 'Setup.exe suspiciously small' }
@@ -332,7 +336,9 @@ jobs:
           )) {
             $asset = $json.assets | Where-Object { $_.name -eq $want }
             if (-not $asset) { throw "$want is not attached to the release" }
-            if ($asset.size -lt 1KB) { throw "$want on the release is suspiciously small: $($asset.size) bytes" }
+            # releases.win.json is legitimately tiny (270 bytes).
+            $min = if ($want -eq 'releases.win.json') { 100 } else { 1KB }
+            if ($asset.size -lt $min) { throw "$want on the release is suspiciously small: $($asset.size) bytes" }
           }
           "release: $($json.url)"
           foreach ($a in $json.assets) { "asset: $($a.name) $($a.size) bytes" }
