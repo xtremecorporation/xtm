@@ -1,0 +1,10 @@
+# Files that are purely XTM's own. During an upstream sync merge these are
+# never overwritten by Mister Download Manager's versions (merge=ours).
+# The driver is activated by the sync workflow (git config merge.ours.driver true);
+# locally, run the same command once if you merge upstream by hand.
+README.md merge=ours
+ATTRIBUTION.md merge=ours
+.gitattributes merge=ours
+.github/** merge=ours
+assets/** merge=ours
+docs/** merge=ours
