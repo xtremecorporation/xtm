@@ -1,0 +1,212 @@
+# XTM upstream sync — Mister Download Manager (anefzaoui/misterdownloadmanager)
+#
+# What this does, on a schedule (daily) or on manual dispatch:
+#   1. Fetches upstream MDM.
+#   2. If there is nothing new, exits quietly.
+#   3. Merges upstream into a fresh sync/upstream-* branch.
+#      XTM branding lives in our own commits on main, so a normal merge
+#      keeps the XTM name/logo/exe names/Velopack updater. Files that are
+#      purely ours (README, banner, this workflow, ...) are protected with
+#      merge=ours in .gitattributes.
+#   4. Runs .github/branding/apply-branding.sh as a guardrail: it verifies
+#      the branding markers survived the merge and fails loudly if upstream
+#      changed something the branding depends on. It never force-overwrites.
+#   5. Runs cargo check.
+#   6. Opens a Pull Request for review (safe default).
+#
+# If the merge conflicts: the merge is aborted, an Issue is opened listing
+# the conflicted files, and the run fails. Nothing is pushed to main.
+#
+# Auto-merge + release (optional, off by default):
+#   Run this workflow manually with auto_merge=true. The PR is merged only
+#   when the merge was clean AND branding check AND cargo check passed.
+#   Publishing a release (Windows build + Velopack pack + GitHub Release,
+#   which is the Velopack update feed) should stay a separate, manually
+#   approved step until the sync has proven itself a few times.
+#
+# Setup (one time, repo Settings):
+#   - Actions enabled (free for public repos).
+#   - Settings > Actions > General > Workflow permissions:
+#     "Read and write permissions" + allow GitHub Actions to create PRs.
+#   - No secrets needed; the built-in GITHUB_TOKEN is used.
+#     Note: PRs opened with GITHUB_TOKEN do not trigger other workflows.
+#     If that ever matters, add a fine-grained PAT as a secret and use it
+#     in the checkout/gh steps instead.
+
+name: Upstream sync (Mister Download Manager)
+
+"on":
+  schedule:
+    # Daily 03:17 UTC = 09:17 Asia/Dhaka. Odd minute avoids the top-of-hour rush.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      auto_merge:
+        description: "Auto-merge the sync PR if merge + branding + build all pass"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/anefzaoui/misterdownloadmanager.git
+  BASE_BRANCH: main
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout XTM (full history, needed for merging upstream)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Configure git identity and merge=ours driver
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Activates the merge=ours rules in .gitattributes so purely-XTM
+          # files (README, banner/logo, workflows, branding) are never
+          # overwritten by an upstream merge.
+          git config merge.ours.driver true
+
+      - name: Fetch upstream MDM
+        id: upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream
+          # Resolve upstream's default branch instead of assuming main/master.
+          UPSTREAM_REF="$(git symbolic-ref --short refs/remotes/upstream/HEAD 2>/dev/null || echo upstream/main)"
+          UPSTREAM_SHA="$(git rev-parse "$UPSTREAM_REF")"
+          echo "ref=$UPSTREAM_REF" >> "$GITHUB_OUTPUT"
+          echo "sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${UPSTREAM_SHA::7}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream $UPSTREAM_REF ($UPSTREAM_SHA) is already merged. Nothing to do."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "New upstream commits on $UPSTREAM_REF:"
+            git log --oneline "HEAD..$UPSTREAM_SHA" | head -50
+          fi
+
+      - name: Create sync branch and merge upstream
+        id: merge
+        if: steps.upstream.outputs.new == 'true'
+        run: |
+          BRANCH="sync/upstream-$(date -u +%Y%m%d)-${{ steps.upstream.outputs.short }}"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          git checkout -b "$BRANCH"
+          if git merge --no-ff --no-edit "${{ steps.upstream.outputs.sha }}"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            echo "Clean merge."
+          else
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt || true
+            echo "Merge conflicts in:"
+            cat /tmp/conflicts.txt
+            # Never force a resolution and never overwrite branding.
+            git merge --abort
+          fi
+
+      - name: Open issue on merge conflict, then fail
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="Upstream sync conflict (${{ steps.upstream.outputs.short }})"
+          EXISTING="$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')"
+          if [ -z "$EXISTING" ]; then
+            {
+              echo "Automatic sync from Mister Download Manager hit merge conflicts and was aborted. Nothing was pushed to \`$BASE_BRANCH\`."
+              echo
+              echo "Upstream commit: \`${{ steps.upstream.outputs.sha }}\`"
+              echo
+              echo "Conflicted files:"
+              sed 's/^/- `/' /tmp/conflicts.txt | sed 's/$/`/'
+              echo
+              echo "A human needs to merge upstream manually, keep the XTM branding (name/logo/exe names/Velopack), and resolve these files."
+            } > /tmp/issue-body.md
+            gh issue create --title "$TITLE" --body-file /tmp/issue-body.md
+          else
+            echo "Issue #$EXISTING already tracks this conflict."
+          fi
+          exit 1
+
+      - name: Verify / re-apply XTM branding (guardrail)
+        id: branding
+        if: steps.merge.outputs.conflict == 'false'
+        run: |
+          chmod +x .github/branding/apply-branding.sh
+          .github/branding/apply-branding.sh
+          if ! git diff --quiet; then
+            git add -A
+            git commit -m "chore(branding): re-apply XTM branding after upstream sync"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.merge.outputs.conflict == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        if: steps.merge.outputs.conflict == 'false'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build check (cargo check)
+        id: build
+        if: steps.merge.outputs.conflict == 'false'
+        continue-on-error: true
+        run: cargo check --workspace
+
+      - name: Push sync branch and open Pull Request
+        id: pr
+        if: steps.merge.outputs.conflict == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git push origin "${{ steps.merge.outputs.branch }}"
+          {
+            echo "Automatic sync from [Mister Download Manager](https://github.com/anefzaoui/misterdownloadmanager) by Ahmed Nefzaoui (GPL-3.0-or-later)."
+            echo
+            echo "- Upstream commit: \`${{ steps.upstream.outputs.sha }}\`"
+            echo "- Branding guardrail: passed (XTM name/logo/exe names/Velopack verified)"
+            echo "- cargo check: ${{ steps.build.outcome }}"
+            echo
+            echo "Upstream commits in this sync:"
+            git log --oneline "origin/$BASE_BRANCH..${{ steps.upstream.outputs.sha }}" | head -50 | sed 's/^/- /'
+            echo
+            echo "Review checklist:"
+            echo "- [ ] App still shows X-TREME TURBO MANAGER name + fox logo"
+            echo "- [ ] exe names still xtm.exe / xtm-cli.exe / xtm-mcp.exe / xtm-nmhost.exe"
+            echo "- [ ] Velopack updater intact, upstream MDM update check still disabled"
+            echo "- [ ] No new upstream strings showing the MDM name in the UI"
+          } > /tmp/pr-body.md
+          PR_URL="$(gh pr create \
+            --base "$BASE_BRANCH" \
+            --head "${{ steps.merge.outputs.branch }}" \
+            --title "Sync upstream Mister Download Manager (${{ steps.upstream.outputs.short }})" \
+            --body-file /tmp/pr-body.md)"
+          echo "url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "Opened $PR_URL"
+
+      # Optional: only when manually dispatched with auto_merge=true AND
+      # everything above passed. Merge commit (not squash) keeps upstream
+      # history, so the next sync stays a clean fast-forward-style merge.
+      # Release publishing is deliberately NOT done here; see docs/UPSTREAM-SYNC.md.
+      - name: Auto-merge (only if requested and all checks passed)
+        if: >-
+          steps.merge.outputs.conflict == 'false' &&
+          steps.build.outcome == 'success' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.auto_merge == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr merge "${{ steps.pr.outputs.url }}" --merge
